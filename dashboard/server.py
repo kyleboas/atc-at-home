@@ -493,4 +493,7 @@ if __name__ == "__main__":
     threading.Thread(target=community_worker, daemon=True).start()
     if "--no-holdout" not in sys.argv:          # only one server should score held-out runs
         threading.Thread(target=holdout_worker, daemon=True).start()
+    # connections waiting to be accepted: socketserver's default is 5, and past that the kernel drops new ones, which
+    # Cloudflare's tunnel only retries 1, 3, 7 s later (a stall that looks like the server hanging)
+    ThreadingHTTPServer.request_queue_size = 128
     ThreadingHTTPServer((host, port), Handler).serve_forever()
