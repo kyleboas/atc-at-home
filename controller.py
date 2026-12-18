@@ -217,8 +217,68 @@ class Pattern:
 
 
 PAT = Pattern()
+# the runway a pattern on each side of the final goes to: right (+1) the vector runway (28R), left
+# (-1) the parallel left of it when it lands too (28L), as on the real left downwind (ADS-B)
+SIDE_RWY = {1: "28R", -1: "28R"}
+
+
+def set_sides(arr):
+    par = [r for r in arr if r in W.RUNWAYS and abs(W.ang_diff(W.RUNWAYS[r].loc_course, PAT.loc_t)) < 5]
+    SIDE_RWY[1] = PAT.ident
+    SIDE_RWY[-1] = min(par or [PAT.ident], key=lambda r: PAT.rwy.to_thr(*W.RUNWAYS[r].thr)[1])
+    for sd in (1, -1):
+        UNDER[sd] = streams_under(sd)
+
+
+def streams_under(side):
+    """Where the other STAR streams to the arrival runways cross the downwind line on that side
+    (SERFR4 EDDYY-CEPIN under a left downwind of the 28s): the furthest crossing along the final
+    (px), None if none, so the downwind stays above them until past it (5-5-4)."""
+    far = None
+    for star in W.K.STAR_IDS:
+        for r in W.ARR_RUNWAYS:
+            try:
+                legs = P.star_legs(star, None, r)
+            except Exception:
+                continue
+            if not legs or star_side(star, r) is not None:
+                continue
+            pts = [W.K.FIXES[lg["fix"]] for lg in legs if lg.get("fix") in W.K.FIXES and lg["pt"] not in ("FM", "VM")]
+            pid = P.APPROACH_IDS.get(r, {}).get(P.default_approach(r))
+            if pid:
+                pts.append(P.intermediate_fix(pid)[1])
+            for p, q in zip(pts, pts[1:]):
+                s1 = side * offset_right(*p, side)[0] - DW_OFFSET
+                s2 = side * offset_right(*q, side)[0] - DW_OFFSET
+                if s1 * s2 > 0 or s1 == s2:
+                    continue
+                k = s1 / (s1 - s2)
+                x = (p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k)
+                far = max(far if far is not None else -99, PAT.px(*x))
+    return far
+
+
+def side_kind(side):
+    return "ils" if "ils" in P.APPROACH_IDS.get(SIDE_RWY[side], {}) else "gps"
+
+
+def pattern_mag(side):
+    """(downwind, base, intercept) magnetic headings of the pattern on that side of the final:
+    right 090/180/254, left 100/360/314 (28R frame; the left downwind runs nearly parallel, as flown)."""
+    return (PAT.hdg(90), PAT.hdg(180), PAT.hdg(254)) if side > 0 else (PAT.hdg(100), PAT.hdg(360), PAT.hdg(314))
+
+
+def outbound_alt(side, x, y):
+    """Downwind altitude of a pattern flown out from over the field: above the STAR streams that
+    cross under the downwind until past them, then down (5-5-4)."""
+    far = UNDER.get(side)
+    return DW_HIGH if far is not None and PAT.px(x, y) < far + 1.5 else DW_LOW
 MAYDAY_MARGIN_S = 180      # a Mayday's slot must land this far inside its fuel deadline, or it diverts
 DOWNWIND_ALT = 7000
+DW_OFFSET = 5.0                             # nm off the final where an outbound STAR heading turns downwind (real ~6)
+DW_HIGH = 8000                              # ... over the STAR streams that cross under it (SERFR4 EDDYY 6,000)
+DW_LOW = 6000                               # ... and once past them (the real left downwind, ADS-B)
+UNDER = {}                                  # side -> px of the furthest STAR stream crossing its downwind
 INTERCEPT_OFFSET = 2.6                      # nm right of the final course when turning to intercept
 X_BASE_MIN, X_BASE_MAX = 15.5, 19.0         # base turn between ~10 and ~16 nm finals (trombone)
 BASE_LIMIT_NM = 25.0                        # latest base turn, along the final from the threshold
@@ -250,16 +310,32 @@ def _star_vec(star, runway):
     return not (pid and end in [lg.get("fix") for lg in P.approach_legs(pid)])
 
 
-# where a STAR that ends in vectors is turned downwind (BDEGA4 before BRIXX over the field; STLER4
-# and WWAVS2 to 19L at MVRKK, where their charted heading 360 is already the downwind)
-DOWNWIND_FIX = {"BDEGA4": "CORKK"}          # others: the STAR's last fix (MVRKK, PDROW, PLLAR)
+# where a STAR that ends in vectors is turned downwind: its last fix (BDEGA4: BRIXX over the field,
+# then its heading 154 out to a left downwind; STLER4 and WWAVS2 to 19L at MVRKK, where their
+# charted heading is already the downwind; PDROW, PLLAR)
+@functools.lru_cache(maxsize=None)
+def downwind_fix(star, runway):
+    return P.star_end(P.star_legs(star, None, runway))[0]
 
 
 @functools.lru_cache(maxsize=None)
-def downwind_fix(star, runway):
-    if star in DOWNWIND_FIX:
-        return DOWNWIND_FIX[star]
-    return P.star_end(P.star_legs(star, None, runway))[0]
+def star_out_course(star, runway):
+    """Magnetic course of the heading leg a vector STAR ends in (BDEGA4: 154 from BRIXX), or None."""
+    fm = [lg for lg in P.star_legs(star, None, runway) if lg["pt"] in ("FM", "VM") and lg.get("crs") is not None]
+    return fm[-1]["crs"] if fm else None
+
+
+def star_side(star, runway):
+    """-1 / +1: a vector STAR ending over the field in a heading leg to one side of the final (BDEGA4
+    at BRIXX, heading 154: left of the 28s), flown out to a downwind on that side; None otherwise."""
+    end = W.K.FIXES.get(downwind_fix(star, runway))
+    crs = star_out_course(star, runway)
+    if end is None or crs is None or abs(offset_right(*end)[0]) > 2.0:
+        return None
+    r = W.unit(PAT.loc_t + 90)
+    h = W.unit(W.mag2true(crs))
+    d = h[0] * r[0] + h[1] * r[1]
+    return None if abs(d) < 0.3 else (1 if d > 0 else -1)
 
 
 @functools.lru_cache(maxsize=None)
@@ -276,20 +352,30 @@ def final_xy(d):
     return PAT.rwy.xy(PAT.rwy.u_thr - d)
 
 
-def offset_right(x, y):
-    """nm right of the vector runway's final course (28R: north), and distance to the threshold along it."""
-    a, v = PAT.rwy.to_thr(x, y)
+def offset_right(x, y, side=1):
+    """nm right of the final course of the side's runway (28R: north), and distance to its threshold."""
+    a, v = W.RUNWAYS[SIDE_RWY[side]].to_thr(x, y)
     return v, a                              # v > 0: right of the inbound course (north)
 
 
-def vector_path(x, y, hdg, gs, phase, x_base=None):
+def vector_path(x, y, hdg, gs, phase, x_base=None, side=1):
     """Track miles of the downwind/base/intercept pattern from here to the threshold.
-    phase 'downwind' with x_base (turn base when px reaches it), 'base', 'intercept'."""
+    phase 'outbound' (heading hdg, true, out to the downwind DW_OFFSET nm off the final), 'downwind'
+    with x_base (turn base when px reaches it), 'base', 'intercept'; side -1 mirrors it left of the final."""
     R = max(1.0, (gs / 3600) / math.radians(min(3.0, math.degrees(9.80665 / 1852 * math.tan(math.radians(25)) / max(gs / 3600, 0.02)))))
     p = (x, y)
     L = 0.0
+    dw_t, base_t, icpt_t = (W.mag2true(h) for h in pattern_mag(side))
+    if phase == "outbound":
+        hx, hy = W.unit(hdg)
+        rx, ry = W.unit(PAT.loc_t + 90)
+        rate = side * (hx * rx + hy * ry)
+        k = max(0.0, (DW_OFFSET - side * offset_right(x, y, side)[0]) / max(0.3, rate))
+        p = (x + hx * k, y + hy * k)
+        L += k + R * math.radians(abs(W.ang_diff(hdg, dw_t)))
+        phase = "downwind"
     if phase == "downwind":
-        ux, uy = W.unit(PAT.downwind_t)
+        ux, uy = W.unit(dw_t)
         # project to the base turn
         px = PAT.px(x, y)
         if x_base is not None and px < x_base:
@@ -297,20 +383,22 @@ def vector_path(x, y, hdg, gs, phase, x_base=None):
             p = (x + ux * k, y + uy * k)
             L += k
         L += R * math.pi / 2
-        bx, by = W.unit(PAT.base_t)
+        bx, by = W.unit(base_t)
         p = (p[0] + ux * R + bx * R, p[1] + uy * R + by * R)
         phase = "base"
     if phase == "base":
-        v, a = offset_right(*p)
-        bx, by = W.unit(PAT.base_t)
+        v, a = offset_right(*p, side)
+        v *= side
+        bx, by = W.unit(base_t)
         # base runs nearly perpendicular to the final course: distance to the intercept turn
-        closing = math.sin(math.radians(abs(W.ang_diff(PAT.loc_t, PAT.base_t))))
+        closing = math.sin(math.radians(abs(W.ang_diff(PAT.loc_t, base_t))))
         k = max(0.0, (v - INTERCEPT_OFFSET) / max(0.3, closing))
         p = (p[0] + bx * k, p[1] + by * k)
-        L += k + R * math.radians(abs(W.ang_diff(PAT.base_t, PAT.intercept_t)))
+        L += k + R * math.radians(abs(W.ang_diff(base_t, icpt_t)))
         phase = "intercept"
-    v, a = offset_right(*p)
-    ang = math.radians(abs(W.ang_diff(PAT.loc_t, PAT.intercept_t)))
+    v, a = offset_right(*p, side)
+    v *= side
+    ang = math.radians(abs(W.ang_diff(PAT.loc_t, icpt_t)))
     leg = max(0.0, v) / max(0.2, math.sin(ang))
     a_join = a - max(0.0, v) / math.tan(ang)
     L += leg
@@ -323,6 +411,7 @@ class Controller:
         self.info = info
         arr = info.get("arr_runways") or ("28R",)
         PAT.set("28R" if "28R" in arr else arr[0])      # the runway radar vectors go to
+        set_sides(arr)
         self.types = info["types"]
         self.done = {}
         self.last_cmd = {}
@@ -385,9 +474,9 @@ def landing_eta(ctl, a):
         return None
     rem = a.get("rem_nm")
     if a["nav"] == "heading" and a["leg"] == "vectors":
-        if sched and sched["phase"] in ("downwind", "base", "intercept"):
-            xb = max(X_BASE_MIN, PAT.px(a["x"], a["y"])) if sched["phase"] == "downwind" else None
-            L, a_join = vector_path(a["x"], a["y"], a["hdg"], a["gs"], sched["phase"], xb)
+        if sched and sched["phase"] in ("outbound", "downwind", "base", "intercept"):
+            xb = max(X_BASE_MIN, PAT.px(a["x"], a["y"])) if sched["phase"] in ("outbound", "downwind") else None
+            L, a_join = vector_path(a["x"], a["y"], a["hdg"], a["gs"], sched["phase"], xb, sched.get("side", 1))
             return L / max(a["gs"], 150) * 3600 + time_to_go(ctl.perf(a), a_join, min(a["alt"], a_join * 320))
     if not sched and a["nav"] == "lnav" and not a["approach_cleared"] and vector_star(a):
         return bdega_eta(ctl, a)
@@ -412,15 +501,21 @@ def route_dist(a, upto):
 
 
 def bdega_eta(ctl, a):
-    """A STAR that ends in vectors (BDEGA4 at BRIXX): the STAR to its downwind fix (CORKK), then our
-    downwind/base/intercept pattern with the earliest base turn, then the final."""
+    """A STAR that ends in vectors (BDEGA4 at BRIXX): the STAR to its downwind fix (BRIXX), out on
+    its heading to the downwind where it ends over the field, then our downwind/base/intercept
+    pattern with the earliest base turn, then the final."""
     route = a["route"] or []
     dfix = downwind_fix(a["star"], a["runway"])
     if dfix in route:
         d, p = route_dist(a, dfix)
     else:
         d, p = 0.0, (a["x"], a["y"])
-    L, a_join = vector_path(p[0], p[1], PAT.downwind_t, 230, "downwind", X_BASE_MIN)
+    side = star_side(a["star"], a["runway"])
+    if side is None:
+        L, a_join = vector_path(p[0], p[1], PAT.downwind_t, 230, "downwind", X_BASE_MIN)
+    else:
+        out_t = W.mag2true(star_out_course(a["star"], a["runway"]))
+        L, a_join = vector_path(p[0], p[1], out_t, 230, "outbound", X_BASE_MIN, side)
     v1 = max(a["gs"], 200)
     t1 = d / v1 * 3600
     if a["holding"]:
@@ -1303,9 +1398,10 @@ class Approach:
             return False
         if v["phase"] == "downwind":
             gs = max(a["gs"], 180)
-            L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, "downwind", max(X_BASE_MAX + 6, PAT.px(a["x"], a["y"])))
+            sd = v.get("side", 1)
+            L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, "downwind", max(X_BASE_MAX + 6, PAT.px(a["x"], a["y"])), sd)
             T = L / gs * 3600 + time_to_go(self.c.perf(a), a_join, a_join * 320)
-            L0, j0 = vector_path(a["x"], a["y"], a["hdg"], gs, "downwind", max(X_BASE_MIN, PAT.px(a["x"], a["y"])))
+            L0, j0 = vector_path(a["x"], a["y"], a["hdg"], gs, "downwind", max(X_BASE_MIN, PAT.px(a["x"], a["y"])), sd)
             T0 = L0 / gs * 3600 + time_to_go(self.c.perf(a), j0, j0 * 320)
             return delay > (T - T0) + 200
         if v["phase"] == "base":
@@ -1352,9 +1448,13 @@ class Approach:
             then = "continue_as_filed"
             if kind not in P.APPROACH_IDS.get(a["runway"], {}):
                 kind = P.default_approach(a["runway"])
+            rwy = a["runway"]
             if vector_star(a):                       # the STAR ends in vectors: ILS off a radar intercept
-                kind, then = P.default_approach(a["runway"]), "expect_vectors"
-            c.send(out, C.expect_approach(a["cs"], approach=kind, runway=a["runway"], then=then))
+                sd = star_side(a["star"], a["runway"])
+                if sd is not None:                   # a downwind left of the final goes to the left runway
+                    rwy = SIDE_RWY[sd]
+                kind, then = P.default_approach(rwy), "expect_vectors"
+            c.send(out, C.expect_approach(a["cs"], approach=kind, runway=rwy, then=then))
             self.kind[a["cs"]] = kind
         arr = self.schedule(acs, t)
         if self.minimum_fuel(arr):
@@ -1395,8 +1495,11 @@ class Approach:
                     if c.quiet(cs, 10):
                         self.level.pop(cs)
                         v = self.vec.get(cs)
-                        if v and v["phase"] in ("downwind", "missed_north"):
+                        if v and v["phase"] in ("outbound", "downwind", "missed_north"):
                             pass
+                        elif v and v["phase"] == "base" and v.get("side", 1) < 0:
+                            c.send(out, C.vector(cs, altitude=max(self.mirrored_intercept_alt(a),
+                                                                  alt_above(mva_for(a)))))
                         elif v and v["phase"] == "base":
                             c.send(out, C.vector(cs, altitude=max(self.intercept_alt(a, "base"),
                                                                   alt_above(mva_for(a)))))
@@ -1510,6 +1613,15 @@ class Approach:
         dfix = downwind_fix(a["star"], a["runway"]) if vs else None
         if vs and not a["holding"] and a["hold_fix"] is None \
                 and (a["leg"] == "vectors" or (route and route[0] == after_fix(a["star"], a["runway"]))):
+            sd = star_side(a["star"], a["runway"])
+            if sd is not None:
+                # over the field (BRIXX): on out its charted heading (154) to a downwind on that side,
+                # down to the downwind altitude (5-6-2)
+                h = int(round(star_out_course(a["star"], a["runway"]))) % 360 or 360
+                alt = max(outbound_alt(sd, a["x"], a["y"]), alt_above(mva_ahead(a["x"], a["y"], W.mag2true(h), a["gs"], from_hdg=a["hdg"])))
+                c.send(out, C.vector(cs, heading=h, altitude=alt))
+                self.vec[cs] = {"phase": "outbound", "side": sd}
+                return
             alt = max(DOWNWIND_ALT, alt_above(mva_ahead(a["x"], a["y"], PAT.downwind_t, a["gs"], from_hdg=a["hdg"])))
             c.send(out, C.vector(cs, heading=PAT.hdg(90), altitude=alt))
             out.append(C.maintain_speed(cs, kts=210, mode=None))
@@ -1743,16 +1855,40 @@ class Approach:
                 self.speed[cs] = (210, "kts")
                 v["phase"] = "downwind"
             return
+        if ph == "outbound":
+            # out on the STAR's heading from over the field: downwind DW_OFFSET nm off the final
+            sd = v["side"]
+            dw_mag = pattern_mag(sd)[0]
+            R = (a["gs"] / 3600) / math.radians(2.2)
+            lead = R * (1 - math.cos(math.radians(abs(W.ang_diff(a["hdg"], W.mag2true(dw_mag))))))
+            if sd * offset_right(a["x"], a["y"], sd)[0] >= DW_OFFSET - lead:
+                alt = max(outbound_alt(sd, a["x"], a["y"]), alt_above(mva_ahead(a["x"], a["y"], W.mag2true(dw_mag), a["gs"], from_hdg=a["hdg"])))
+                v["alt"] = alt
+                if cs in self.level:
+                    c.send(out, C.vector(cs, heading=dw_mag))
+                else:
+                    c.send(out, C.vector(cs, heading=dw_mag, altitude=alt))
+                out.append(C.maintain_speed(cs, kts=210, mode=None))
+                self.speed[cs] = (210, "kts")
+                v["phase"] = "downwind"
+            return
         if ph == "downwind":
             xb = self.plan_base(a)
             v["x_base"] = xb
             ax = PAT.px(a["x"], a["y"])
+            away = "left" if v.get("side", 1) > 0 else "right"      # a 360 away from the final
+            if v.get("alt") and cs not in self.level and a["leg"] != "360":
+                low = max(outbound_alt(v["side"], a["x"], a["y"]), alt_above(mva_ahead(a["x"], a["y"], a["hdg"], a["gs"], from_hdg=a["hdg"])))
+                if low < v["alt"]:                   # past the streams under the downwind: down
+                    c.send(out, C.vector(cs, altitude=low))
+                    v["alt"] = low
+                    return
             if not a["leg"] == "360" and self.trombone_short(a, max(xb, ax)) > 60:
                 # more delay than the trombone can take: a 360 on the downwind, away from the
                 # final (5-6-2), or slow down if traffic follows, rather than turning base early
                 # into the other streams' slots (5-9-6)
                 if self.t360.get(cs, -999) < c.t - 200 and not self.followed(a, acs):
-                    c.send(out, C.make_360(cs, direction="left"))
+                    c.send(out, C.make_360(cs, direction=away))
                     self.t360[cs] = c.t
                     return
                 if self.speed.get(cs, (None,))[0] != 180:
@@ -1767,7 +1903,7 @@ class Approach:
             if far and a["leg"] != "360" and self.join_conflict(a, "downwind", acs, ax):
                 # at the limit with the final still busy: a 360 on the downwind (5-6-2) instead
                 if self.t360.get(cs, -999) < c.t - 200 and mva_clear_360(a):
-                    c.send(out, C.make_360(cs, direction="left"))
+                    c.send(out, C.make_360(cs, direction=away))
                     self.t360[cs] = c.t
                     return
             if a["leg"] == "360":
@@ -1776,7 +1912,8 @@ class Approach:
                 v["x_base"] = ax
                 # a downwind on the far side of the final (ALWYS3 at BERKS for 10L): base and
                 # intercept mirrored, toward the final from that side (5-9-2)
-                v["side"] = -1 if offset_right(a["x"], a["y"])[0] < -INTERCEPT_OFFSET else 1
+                if "side" not in v:
+                    v["side"] = -1 if offset_right(a["x"], a["y"])[0] < -INTERCEPT_OFFSET else 1
                 base_mag = PAT.hdg(180) if v["side"] > 0 else PAT.hdg(360)
                 if v["side"] > 0:
                     alt = self.intercept_alt(a, "base")
@@ -1832,24 +1969,25 @@ class Approach:
 
     def mirrored_intercept_alt(self, a):
         """Below the glidepath where a mirrored intercept joins, never below the MVA (5-9-1, 5-6-3)."""
-        _, along = offset_right(a["x"], a["y"])
+        _, along = offset_right(a["x"], a["y"], -1)
         join = along - INTERCEPT_OFFSET / math.tan(math.radians(30))
-        gs_alt = PAT.rwy.glide_alt(max(2.0, join), PAT.rwy.gs_angle)
+        rwy = W.RUNWAYS[SIDE_RWY[-1]]
+        gs_alt = rwy.glide_alt(max(2.0, join), rwy.gs_angle)
         return max(2000, min(alt_below(gs_alt - 200), 5000))
 
     def mirrored_base(self, a, v, out):
         """Base toward the final from its left side, then a 30 degree intercept from that side."""
         c = self.c
         cs = a["cs"]
-        off, along = offset_right(a["x"], a["y"])
-        base_t = W.mag2true(PAT.hdg(360))
-        icpt = PAT.hdg(314)
+        off, along = offset_right(a["x"], a["y"], -1)
+        _, base_mag, icpt = pattern_mag(-1)
+        base_t = W.mag2true(base_mag)
         R = (a["gs"] / 3600) / math.radians(2.2)
         lead = R * (1 - math.cos(math.radians(60)))
         if -off <= INTERCEPT_OFFSET + lead and abs(W.ang_diff(a["hdg"], base_t)) < 8:
             alt = max(self.mirrored_intercept_alt(a),
                       alt_above(mva_ahead(a["x"], a["y"], W.mag2true(icpt), a["gs"], from_hdg=a["hdg"])))
-            c.send(out, C.cleared_approach(cs, approach=PAT.kind, runway=PAT.ident, heading=icpt, altitude=alt))
+            c.send(out, C.cleared_approach(cs, approach=side_kind(-1), runway=SIDE_RWY[-1], heading=icpt, altitude=alt))
             if a["alt"] > alt + 200 and cs not in self.level:
                 out.append(C.vector(cs, heading=icpt, altitude=alt))
             out.append(C.approach_speed(cs, kts=180, until_nm=6))
@@ -1869,7 +2007,8 @@ class Approach:
             if o != a["cs"] and v.get("x_base") and v["phase"] in ("downwind", "base") and self.sta.get(o, 0) < mine:
                 xb = max(xb, v["x_base"] + 4.0)
         while xb < X_BASE_MAX:
-            L, a_join = vector_path(a["x"], a["y"], a["hdg"], max(a["gs"], 200), "downwind", max(xb, PAT.px(a["x"], a["y"])))
+            L, a_join = vector_path(a["x"], a["y"], a["hdg"], max(a["gs"], 200), "downwind", max(xb, PAT.px(a["x"], a["y"])),
+                                    self.side(a))
             T = L / max(a["gs"], 200) * 3600 + time_to_go(perf, a_join, a_join * 320)
             if T >= target - 5:
                 break
@@ -1884,7 +2023,7 @@ class Approach:
         """Traffic for 28L/28R that would be within 3.5 track miles of where this vectored
         arrival joins the final, at the time it gets there (5-9-6: 3 nm until established)."""
         gs = max(a["gs"], 180)
-        L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, phase, x_base)
+        L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, phase, x_base, self.side(a))
         T = L / gs * 3600
         for o in acs.values():
             if o is a or not o["airborne"] or o["intent"] != "arrival" or o["missed"] or o["rem_nm"] is None \
@@ -1902,7 +2041,7 @@ class Approach:
         """Seconds the rest of the vector pattern from here lands ahead of the slot."""
         target = self.sta.get(a["cs"], self.c.t) - self.c.t
         gs = max(a["gs"], 180)
-        L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, phase)
+        L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, phase, None, self.side(a))
         return target - (L / gs * 3600 + time_to_go(self.c.perf(a), a_join, a_join * 320))
 
     def trombone_short(self, a, xb):
@@ -1910,9 +2049,13 @@ class Approach:
         ahead of the slot."""
         target = self.sta.get(a["cs"], self.c.t) - self.c.t
         gs = max(a["gs"], 180)
-        L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, "downwind", max(xb, PAT.px(a["x"], a["y"])))
+        L, a_join = vector_path(a["x"], a["y"], a["hdg"], gs, "downwind", max(xb, PAT.px(a["x"], a["y"])), self.side(a))
         T = L / gs * 3600 + time_to_go(self.c.perf(a), a_join, a_join * 320)
         return target - T
+
+    def side(self, a):
+        """Side of the final the arrival's vector pattern is on: +1 right (28R: north), -1 left."""
+        return self.vec.get(a["cs"], {}).get("side", 1)
 
     def intercept_alt(self, a, phase):
         L, a_join = vector_path(a["x"], a["y"], a["hdg"], a["gs"], phase)
